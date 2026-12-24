@@ -7,6 +7,7 @@ import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.*;
 import net.runelite.api.coords.WorldPoint;
+import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
 import net.runelite.client.Notifier;
 import net.runelite.client.config.ConfigManager;
@@ -27,7 +28,10 @@ public class ReminderPlugin extends Plugin
 
 	private HashMap<Integer, List<String>> pairsMap = new HashMap<>();
 
-	int tickDelay;
+	private static final int CONTAINER_GRACE_TICKS = 3;
+	private int incompleteTicks;
+	private int tickDelay;
+	private int lastRegion;
 
 	@Inject
 	private Notifier notifier;
@@ -42,13 +46,13 @@ public class ReminderPlugin extends Plugin
 	protected void startUp() throws Exception
 	{
 		loadPairs();
-		tickDelay = 0;
+		resetReminder();
 	}
 
-	public boolean isInListedZone()
+	private void resetReminder()
 	{
-		return client.getLocalPlayer() != null
-			&& pairsMap.containsKey(WorldPoint.fromLocalInstance(client, client.getLocalPlayer().getLocalLocation()).getRegionID());
+		tickDelay = 0;
+		incompleteTicks = 0;
 	}
 
 	private void loadPairs()
@@ -88,65 +92,93 @@ public class ReminderPlugin extends Plugin
 
 	}
 
-	private void incrementCounter()
-	{
-		if (tickDelay == config.ticksNum())
-		{
-			tickDelay = 0;
-		}
-		else
-		{
-			tickDelay++;
-		}
-	}
-
 	@Subscribe
 	public void onGameTick(GameTick tick)
 	{
-		int debug = WorldPoint.fromLocalInstance(client, client.getLocalPlayer().getLocalLocation()).getRegionID();
-		System.out.println(debug);
-		boolean anyItem = false;
-		loadPairs();
-
-		if (isInListedZone())
+		Player player = client.getLocalPlayer();
+		if (player == null || player.getLocalLocation() == null)
 		{
-			int currentRegion = WorldPoint.fromLocalInstance(client, client.getLocalPlayer().getLocalLocation()).getRegionID();
-			if (null != pairsMap.get(currentRegion))
+			resetReminder();
+			return;
+		}
+
+		int region = WorldPoint.fromLocalInstance(client, player.getLocalLocation()).getRegionID();
+		if (region != lastRegion)
+		{
+			resetReminder();
+			lastRegion = region;
+		}
+
+		loadPairs();
+		List<String> required = pairsMap.get(region);
+		if (required == null)
+		{
+			return;
+		}
+
+		String message = checkItems(required, client.getItemContainer(InventoryID.INVENTORY),
+			client.getItemContainer(InventoryID.EQUIPMENT), config.ticksNum());
+		if (message != null)
+		{
+			notifier.notify(message);
+		}
+	}
+
+	String checkItems(List<String> required, ItemContainer inventory, ItemContainer equipment, int ticksBetween)
+	{
+		for (String item : required)
+		{
+			int id = Integer.parseInt(item);
+			if ((inventory != null && inventory.contains(id)) || (equipment != null && equipment.contains(id)))
 			{
-
-				ItemContainer inventory = client.getItemContainer(InventoryID.INVENTORY);
-				ItemContainer equipment = client.getItemContainer(InventoryID.EQUIPMENT);
-
-				for (int i = 0; i < pairsMap.get(currentRegion).size(); i++)
-				{
-					if (!inventory.contains(Integer.parseInt(pairsMap.get(currentRegion).get(i))) &&
-						!equipment.contains(Integer.parseInt(pairsMap.get(currentRegion).get(i))))
-					{
-						anyItem = true;
-					}
-				}
-				if (anyItem)
-				{
-					if (tickDelay == 0)
-					{
-						notifier.notify("You are missing an item!");
-						incrementCounter();
-					}
-					else
-					{
-						incrementCounter();
-					}
-				}
+				continue;
 			}
+
+			// A container may be unavailable on login. Allow it to load, then give
+			// one reminder without claiming the item is definitely missing.
+			if (inventory == null || equipment == null)
+			{
+				tickDelay = 0;
+				if (incompleteTicks == CONTAINER_GRACE_TICKS)
+				{
+					return null;
+				}
+				incompleteTicks++;
+				return incompleteTicks == CONTAINER_GRACE_TICKS
+					? "Check your items. Inventory or equipment is unavailable." : null;
+			}
+
+			incompleteTicks = 0;
+			if (tickDelay > 0)
+			{
+				tickDelay--;
+				return null;
+			}
+			tickDelay = ticksBetween;
+			return "You are missing an item!";
+		}
+
+		resetReminder();
+		return null;
+	}
+
+	@Subscribe
+	public void onGameStateChanged(GameStateChanged event)
+	{
+		if (event.getGameState() == GameState.LOGIN_SCREEN || event.getGameState() == GameState.HOPPING)
+		{
+			resetReminder();
 		}
 	}
 
 	@Subscribe
 	public void onConfigChanged(ConfigChanged event)
 	{
-		tickDelay = 0;
+		if ("ItemReminders".equals(event.getGroup()))
+		{
+			resetReminder();
+		}
 	}
-
 
 	@Provides
 	ReminderConfig provideConfig(ConfigManager configManager)
